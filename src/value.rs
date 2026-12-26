@@ -179,26 +179,27 @@ impl FromMemcacheValue for String {
     }
 }
 
+// The server pads a number with spaces if `decrement` makes it shorter.
 macro_rules! impl_from_memcache_value_for_number {
     ($ty:ident) => {
         impl FromMemcacheValue for $ty {
             fn from_memcache_value(value: Vec<u8>, _: u32) -> MemcacheValue<Self> {
                 let s: String = FromMemcacheValue::from_memcache_value(value, 0)?;
-                Ok(Self::from_str(s.as_str())?)
+                Ok(Self::from_str(s.trim_end_matches(' '))?)
             }
         }
 
         impl FromMemcacheValue for ($ty, u32) {
             fn from_memcache_value(value: Vec<u8>, flags: u32) -> MemcacheValue<Self> {
                 let s: String = FromMemcacheValue::from_memcache_value(value, 0)?;
-                Ok(($ty::from_str(s.as_str())?, flags))
+                Ok(($ty::from_str(s.trim_end_matches(' '))?, flags))
             }
         }
 
         impl FromMemcacheValueExt for ($ty, u32, Option<u64>) {
             fn from_memcache_value(value: Vec<u8>, flags: u32, cas: Option<u64>) -> MemcacheValue<Self> {
                 let s: String = FromMemcacheValue::from_memcache_value(value, 0)?;
-                Ok(($ty::from_str(s.as_str())?, flags, cas))
+                Ok(($ty::from_str(s.trim_end_matches(' '))?, flags, cas))
             }
 
             fn requires_cas() -> bool {
@@ -219,3 +220,20 @@ impl_from_memcache_value_for_number!(i32);
 impl_from_memcache_value_for_number!(i64);
 impl_from_memcache_value_for_number!(f32);
 impl_from_memcache_value_for_number!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_padded_by_decrement() {
+        let value = || b"9 ".to_vec();
+        assert_eq!(<u64 as FromMemcacheValue>::from_memcache_value(value(), 0).unwrap(), 9);
+        assert_eq!(
+            <(i32, u32) as FromMemcacheValue>::from_memcache_value(value(), 1).unwrap(),
+            (9, 1)
+        );
+        let with_cas: (u8, u32, Option<u64>) = FromMemcacheValueExt::from_memcache_value(value(), 1, Some(2)).unwrap();
+        assert_eq!(with_cas, (9, 1, Some(2)));
+    }
+}
