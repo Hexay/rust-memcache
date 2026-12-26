@@ -167,27 +167,38 @@ pub fn parse_get_response<R: io::Read, V: FromMemcacheValueExt>(reader: &mut R) 
     }
 }
 
+fn parse_gets_value<V: FromMemcacheValueExt>(response: Response) -> Result<(String, V), MemcacheError> {
+    let Response {
+        header,
+        key,
+        extras,
+        value,
+    } = response.err()?;
+    let flags = Cursor::new(extras).read_u32::<BigEndian>()?;
+    let key = String::from_utf8(key)?;
+    let value = FromMemcacheValueExt::from_memcache_value(value, flags, Some(header.cas))?;
+    Ok((key, value))
+}
+
 pub fn parse_gets_response<R: io::Read, V: FromMemcacheValueExt>(
     reader: &mut R,
     max_responses: usize,
 ) -> Result<HashMap<String, V>, MemcacheError> {
-    let mut result = HashMap::new();
+    // Errors are returned at the end, so that no response is left for the next command.
+    let mut result = Ok(HashMap::new());
     for _ in 0..=max_responses {
-        let Response {
-            header,
-            key,
-            extras,
-            value,
-        } = parse_response(reader)?.err()?;
-        if header.opcode == Opcode::Noop as u8 {
-            return Ok(result);
+        let response = parse_response(reader)?;
+        if response.header.opcode == Opcode::Noop as u8 {
+            return result;
         }
-        let flags = Cursor::new(extras).read_u32::<BigEndian>()?;
-        let key = String::from_utf8(key)?;
-        result.insert(
-            key,
-            FromMemcacheValueExt::from_memcache_value(value, flags, Some(header.cas))?,
-        );
+        if let Ok(values) = &mut result {
+            match parse_gets_value(response) {
+                Ok((key, value)) => {
+                    values.insert(key, value);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
     }
     Err(ServerError::BadResponse(Cow::Borrowed("Expected end of gets response")))?
 }
@@ -264,5 +275,25 @@ mod tests {
             Err(e) => panic!("unexpected error: {:?}", e),
             Ok(_) => panic!("expected an error"),
         }
+    }
+
+    #[test]
+    fn gets_reads_all_responses_after_an_invalid_value() {
+        let mut bytes = Vec::new();
+        for (opcode, body) in [
+            (Opcode::GetKQ, &b"\0\0\0\0atext"[..]),
+            (Opcode::GetKQ, &b"\0\0\0\0b2"[..]),
+            (Opcode::Noop, &b""[..]),
+        ] {
+            let empty = body.is_empty();
+            let mut response = response_bytes(u16::from(!empty), if empty { 0 } else { 4 }, body.len() as u32, body);
+            response[1] = opcode as u8;
+            bytes.extend(response);
+        }
+
+        let mut reader = &bytes[..];
+        let result = parse_gets_response::<_, i32>(&mut reader, 2);
+        assert!(matches!(result, Err(MemcacheError::ParseError(_))));
+        assert!(reader.is_empty());
     }
 }
